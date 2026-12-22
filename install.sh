@@ -1,720 +1,304 @@
 #!/bin/sh
-# LuminarisMD Community — easy installer
+# LuminarisMD Community — installer
 #
 #   curl -LsSf https://raw.githubusercontent.com/froegeg/LuminarisMD-Community/main/install.sh | sh
 #
+# Termux, Linux (apt, dnf, yum, pacman, apk, zypper), WSL, macOS (Homebrew),
+# FreeBSD, Windows (Git Bash).
+#
 # Opsi (env):
-#   LUMINARIS_DIR=~/LuminarisMD            folder tujuan
-#   LUMINARIS_LOG=~/luminaris.install.log  lokasi log instalasi
-#   LUMINARIS_VERSION=v2.2.6               versi yang ditampilkan
-#   LUMINARIS_SKIP_DEPS=1                  lewati install paket sistem (Termux)
-#   LUMINARIS_SKIP_INSTALL=1               lewati npm install
-#   LUMINARIS_ZIP_URL=<url>                paket rilis alternatif
-#   LUMINARIS_ZIP_SHA256=<hex>             checksum paket alternatif
-#   LUMINARIS_OPEN_SHELL=1                 buka shell di folder instalasi setelah selesai
+#   LUMINARIS_DIR=~/LuminarisMD   folder tujuan
+#   LUMINARIS_LOG=~/luminaris.install.log
+#   LUMINARIS_YES=1               pasang paket sistem tanpa bertanya
+#   LUMINARIS_SKIP_DEPS=1         lewati paket sistem
+#   LUMINARIS_SKIP_INSTALL=1      lewati npm install
+#   LUMINARIS_VERBOSE=1           tampilkan semua output perintah
+#   LUMINARIS_ZIP_URL=...         sumber ZIP lain
+#   NO_COLOR=1                    tanpa warna
 
 set -eu
 
 REPO="froegeg/LuminarisMD-Community"
-RELEASE_API="https://api.github.com/repos/$REPO/releases/latest"
 ZIP_URL="${LUMINARIS_ZIP_URL:-https://github.com/$REPO/releases/latest/download/LuminarisMD.zip}"
-if [ -n "${LUMINARIS_ZIP_URL:-}" ]; then
-  ZIP_URLS="$ZIP_URL"
-else
-  # release-assets.githubusercontent.com diblokir di beberapa jaringan.
-  ZIP_URLS="$ZIP_URL https://gh-proxy.com/$ZIP_URL https://ghfast.top/$ZIP_URL"
-fi
 DEST="${LUMINARIS_DIR:-$HOME/LuminarisMD}"
 LOG="${LUMINARIS_LOG:-$HOME/luminaris.install.log}"
-APP_AUTHOR="froegeg"
-APP_VERSION="${LUMINARIS_VERSION:-v2.2.6}"
-TOTAL_STEPS=5
+MARK=".install-incomplete"
+TMP="" PID="" STEP=0 TOTAL=5
 
-TMP=""
-UPDATE=0
-BACKUP=""
-PCT=0
-RUN_PID=""
-START_TS=$(date +%s)
-
-# ── Warna (hanya kalau stdout TTY) ──────────────────────────────────
-IS_TTY=0
-if [ -t 1 ] && [ "${TERM:-}" != "dumb" ]; then
-  IS_TTY=1
-fi
-
-if [ "$IS_TTY" = "1" ] && [ -z "${NO_COLOR:-}" ]; then
-  C_R=$(printf '\033[0m')
-  C_B=$(printf '\033[1m')
-  C_D=$(printf '\033[2m')
-  C_C=$(printf '\033[36m')
-  C_M=$(printf '\033[35m')
-  C_G=$(printf '\033[32m')
-  C_Y=$(printf '\033[33m')
-  C_E=$(printf '\033[31m')
-else
-  C_R=""
-  C_B=""
-  C_D=""
-  C_C=""
-  C_M=""
-  C_G=""
-  C_Y=""
-  C_E=""
-fi
-
-# ── Util ────────────────────────────────────────────────────────────
+# ── Deteksi platform ────────────────────────────────────────────────
 need() { command -v "$1" >/dev/null 2>&1; }
-is_termux() { [ -n "${TERMUX_VERSION:-}" ] || [ -d "/data/data/com.termux" ]; }
 
-sha256_of() {
-  if need sha256sum; then
-    sha256sum "$1" | awk '{print $1}'
-  elif need shasum; then
-    shasum -a 256 "$1" | awk '{print $1}'
-  fi
-}
-
-release_digest() {
-  if [ -n "${LUMINARIS_ZIP_SHA256:-}" ]; then
-    printf '%s' "$LUMINARIS_ZIP_SHA256"
-    return 0
-  fi
-  # Paket custom tidak punya entri digest di API rilis.
-  [ -n "${LUMINARIS_ZIP_URL:-}" ] && return 0
-  curl -fsSL --connect-timeout 10 --max-time 20 "$RELEASE_API" 2>/dev/null |
-    sed -n 's/.*"digest":[[:space:]]*"sha256:\([0-9a-f]\{64\}\)".*/\1/p' |
-    head -n 1
-}
-
-pick_zip_url() {
-  for candidate in $ZIP_URLS; do
-    log "  Menguji akses paket: $candidate"
-    if curl -fsIL --connect-timeout 8 --max-time 20 "$candidate" >/dev/null 2>&1; then
-      printf '%s' "$candidate"
-      return 0
-    fi
-  done
-  return 1
-}
-
-if is_termux; then
-  ENV_LABEL="Termux"
+OS=linux PM="" NAME="Linux"
+if [ -n "${TERMUX_VERSION:-}" ] || case "${PREFIX:-}" in *com.termux*) true ;; *) false ;; esac; then
+  OS=termux PM=pkg NAME="Termux (Android)"
 else
-  ENV_LABEL=$(uname -s)
+  case "$(uname -s)" in
+    Darwin) OS=mac NAME="macOS"; need brew && PM=brew ;;
+    FreeBSD) OS=bsd NAME="FreeBSD" PM=pkg ;;
+    MINGW*|MSYS*|CYGWIN*) OS=windows NAME="Windows (Git Bash)" ;;
+    *)
+      [ -r /etc/os-release ] && NAME=$(. /etc/os-release && printf '%s' "${PRETTY_NAME:-Linux}")
+      grep -qi microsoft /proc/version 2>/dev/null && NAME="$NAME (WSL)"
+      for p in apt-get dnf yum pacman apk zypper; do
+        if need "$p"; then PM=$p; break; fi
+      done ;;
+  esac
 fi
 
-log() { printf '%s\n' "$*" >>"$LOG"; }
-
-clip_line() {
-  clip_text=$1
-  clip_max=$2
-  [ "$IS_TTY" = "1" ] || { printf '%s' "$clip_text"; return 0; }
-  case "$clip_max" in
-    ''|*[!0-9]*) clip_max=40 ;;
-  esac
-  [ "$clip_max" -lt 8 ] && clip_max=8
-  if [ "${#clip_text}" -gt "$clip_max" ]; then
-    printf '%s...' "$(printf '%s' "$clip_text" | cut -c1-$((clip_max - 3)))"
-  else
-    printf '%s' "$clip_text"
-  fi
+# ── Tampilan: menyesuaikan lebar layar ──────────────────────────────
+width() {
+  w="${COLUMNS:-}"
+  [ -n "$w" ] || w=$( (stty size </dev/tty) 2>/dev/null | awk '{print $2}')
+  case "$w" in ''|*[!0-9]*|0) w=80 ;; esac
+  [ "$w" -gt 56 ] && w=56
+  [ "$w" -lt 24 ] && w=24
+  printf '%s' "$w"
 }
+W=$(width)
 
-say() {
-  cols=$(term_cols)
-  printf '  %s▸%s %s\n' "$C_C" "$C_R" "$(clip_line "$*" $((cols - 5)))"
-  log "  ▸ $*"
-}
-ok() {
-  cols=$(term_cols)
-  printf '  %s✓%s %s\n' "$C_G" "$C_R" "$(clip_line "$*" $((cols - 5)))"
-  log "  ✓ $*"
-}
-warn() {
-  cols=$(term_cols)
-  printf '  %s!%s %s\n' "$C_Y" "$C_R" "$(clip_line "$*" $((cols - 5)))"
-  log "  ! $*"
-}
-err() {
-  cols=$(term_cols)
-  printf '  %s✗%s %s\n' "$C_E" "$C_R" "$(clip_line "$*" $((cols - 5)))"
-  log "  ✗ $*"
-}
+TTY=0; [ -t 1 ] && [ "${TERM:-}" != "dumb" ] && TTY=1
+R="" B="" D="" G="" Y="" C="" E=""
+if [ "$TTY" = 1 ] && [ -z "${NO_COLOR:-}" ]; then
+  E=$(printf '\033')
+  R="$E[0m" B="$E[1m" D="$E[2m" G="$E[32m" Y="$E[33m" C="$E[36m" E="$E[31m"
+fi
+UTF=0
+case "${LC_ALL:-${LC_CTYPE:-${LANG:-}}}" in *[Uu][Tt][Ff]*) UTF=1 ;; esac
+[ "$OS" = termux ] && UTF=1
+if [ "$UTF" = 1 ]; then S_OK="✓" S_NO="✗" S_WARN="!" HR="─" ON="■" OFF="□"
+else S_OK="OK" S_NO="X" S_WARN="!" HR="-" ON="#" OFF="."; fi
 
-# Lebar terminal; dihitung ulang setiap render supaya ikut saat window di-resize.
-term_cols() {
-  cols=""
-  if [ "$IS_TTY" = "1" ]; then
-    if command -v stty >/dev/null 2>&1; then
-      sz=$(stty size < /dev/tty 2>/dev/null || true)
-      case "$sz" in
-        *' '*) cols=${sz#* } ;;
-      esac
-    fi
-    [ -z "$cols" ] && cols="${COLUMNS:-}"
-  fi
-  case "${cols:-}" in
-    ''|*[!0-9]*) cols=80 ;;
-  esac
-  [ "$cols" -lt 32 ] && cols=32
-  [ "$cols" -gt 120 ] && cols=120
-  printf '%s' "$cols"
-}
-
-repeat_char() {
-  # $1 = karakter, $2 = jumlah
-  awk -v c="$1" -v n="$2" 'BEGIN { for (i = 0; i < n; i++) printf "%s", c }'
-}
-
-clear_line() {
-  if [ "$IS_TTY" = "1" ]; then
-    printf '\r\033[K'
-  fi
-  return 0
-}
-
-rule() {
-  cols=$(term_cols)
-  n=$((cols - 3))
-  [ "$n" -lt 10 ] && n=10
-  if [ "$IS_TTY" = "1" ]; then
-    printf '  %s' "$C_D"
-    awk -v n="$n" 'BEGIN { for (i = 0; i < n; i++) printf "─" }'
-    printf '%s\n' "$C_R"
-  else
-    awk -v n="$n" 'BEGIN { for (i = 0; i < n; i++) printf "-"; print "" }'
-  fi
-}
-
-spin_char() {
-  case $(( $1 % 4 )) in
-    0) printf '|' ;;
-    1) printf '/' ;;
-    2) printf '-' ;;
-    3) printf '\\' ;;
-  esac
-}
-
-elapsed() {
-  elapsed_now=$(date +%s)
-  elapsed_secs=$((elapsed_now - START_TS))
-  elapsed_mins=$((elapsed_secs / 60))
-  elapsed_rem=$((elapsed_secs % 60))
-  if [ "$elapsed_mins" -gt 0 ]; then
-    printf '%dm %ds' "$elapsed_mins" "$elapsed_rem"
-  else
-    printf '%ds' "$elapsed_secs"
-  fi
-}
-
-# ── Progress bar ────────────────────────────────────────────────────
-draw_bar() {
-  bar_pct=$1
-  bar_label=$2
-  bar_mode=$3
-  bar_spin=${4:-}
-
-  case "$bar_pct" in
-    ''|*[!0-9]*) bar_pct=0 ;;
-  esac
-  [ "$bar_pct" -lt 0 ] && bar_pct=0
-  [ "$bar_pct" -gt 100 ] && bar_pct=100
-
-  cols=$(term_cols)
-  if [ "$bar_mode" = "live" ]; then
-    bar_overhead=15
-  else
-    bar_overhead=12
-  fi
-
-  bar_max_label=$((cols - bar_overhead - 10))
-  [ "$bar_max_label" -lt 0 ] && bar_max_label=0
-  if [ "$bar_max_label" -gt 0 ]; then
-    bar_label=$(printf '%s' "$bar_label" | cut -c1-"$bar_max_label")
-  else
-    bar_label=""
-  fi
-
-  bar_label_len=${#bar_label}
-  bar_width=$((cols - bar_overhead - bar_label_len - 1))
-  [ "$bar_width" -lt 10 ] && bar_width=10
-  [ "$bar_width" -gt 60 ] && bar_width=60
-
-  bar_filled=$((bar_pct * bar_width / 100))
-  bar_empty=$((bar_width - bar_filled))
-  bar_fill=$(repeat_char '█' "$bar_filled")
-  bar_void=$(repeat_char '░' "$bar_empty")
-
-  if [ "$IS_TTY" = "1" ]; then
-    if [ "$bar_mode" = "live" ]; then
-      printf '\r\033[K  %s▕%s%s%s%s%s%s▏%s %s%3d%%%s  %s%s%s %s' \
-        "$C_C" "$C_G" "$bar_fill" "$C_D" "$bar_void" "$C_R" "$C_C" "$C_R" \
-        "$C_B" "$bar_pct" "$C_R" "$C_Y" "$bar_spin" "$C_R" "$bar_label"
-    else
-      printf '  %s▕%s%s%s%s%s%s▏%s %s%3d%%%s  %s\n' \
-        "$C_C" "$C_G" "$bar_fill" "$C_D" "$bar_void" "$C_R" "$C_C" "$C_R" \
-        "$C_B" "$bar_pct" "$C_R" "$bar_label"
-    fi
-  else
-    [ "$bar_mode" = "live" ] && return 0
-    printf '  [%3d%%] %s\n' "$bar_pct" "$bar_label"
-  fi
-}
-
-progress() {
-  prog_pct=$1
-  prog_label=$2
-  case "$prog_pct" in
-    ''|*[!0-9]*) prog_pct=0 ;;
-  esac
-  [ "$prog_pct" -gt 100 ] && prog_pct=100
-  PCT=$prog_pct
-  draw_bar "$prog_pct" "$prog_label" line
-  log "  [$prog_pct%] $prog_label"
-}
-
-# ── Error / cleanup ─────────────────────────────────────────────────
-show_tail() {
-  [ -s "$1" ] || return 0
-  printf '\n  %sOutput terakhir:%s\n' "$C_D" "$C_R"
-  tail -n 12 "$1" | while IFS= read -r tail_line; do
-    printf '  %s│%s %s\n' "$C_E" "$C_R" "$tail_line"
-  done
-}
-
+log()  { printf '%s\n' "$*" >>"$LOG"; }
+out()  { printf '%s\n' "$*"; }
+rule() { i=0; l=""; while [ $i -lt "$W" ]; do l="$l$HR"; i=$((i+1)); done; out "$D$l$R"; }
+ok()   { out " $G$S_OK$R $*"; log "OK  $*"; }
+info() { out "   $D$*$R"; log "    $*"; }
+warn() { out " $Y$S_WARN$R $*"; log "!!  $*"; }
+cmd()  { out "   $C$*$R"; log "    \$ $*"; }   # satu baris utuh agar mudah disalin
 fail() {
-  clear_line
-  err "$*"
-  if [ -n "${TMP:-}" ] && [ -s "$TMP/cmd.out" ]; then
-    show_tail "$TMP/cmd.out"
-  fi
-  if [ -n "${BACKUP:-}" ]; then
-    printf '  %sBackup:%s %s\n' "$C_Y" "$C_R" "$BACKUP"
-    log "  Backup: $BACKUP"
-  fi
-  printf '\n  %sLog:%s %s\n' "$C_D" "$C_R" "$LOG"
+  out ""; out " $E$S_NO $*$R"; log "XX  $*"
+  out "   Log: $LOG"
   exit 1
+}
+step() {
+  STEP=$((STEP+1)); bar=""; i=1
+  while [ $i -le $TOTAL ]; do
+    if [ $i -le $STEP ]; then bar="$bar$ON"; else bar="$bar$OFF"; fi; i=$((i+1))
+  done
+  out ""; out "$C$bar$R $B$STEP/$TOTAL $*$R"; log ""; log "== $STEP/$TOTAL $* =="
+}
+
+# run "label pendek" perintah...  (output ke log, layar hanya status)
+run() {
+  label=$1; shift
+  log "\$ $*"
+  from=$(( $(wc -l <"$LOG") + 1 ))
+  if [ "${LUMINARIS_VERBOSE:-0}" = 1 ]; then
+    out "   $label..."
+    st="$TMP/status"; rm -f "$st"
+    { set +e; "$@" 2>&1 </dev/null; echo $? >"$st"; } | tee -a "$LOG"
+    rc=$(cat "$st" 2>/dev/null || echo 1)
+  else
+    "$@" >>"$LOG" 2>&1 </dev/null &
+    PID=$!
+    if [ "$TTY" = 1 ]; then
+      t0=$(date +%s); n=0
+      while kill -0 "$PID" 2>/dev/null; do
+        case $((n % 4)) in 0) f='|' ;; 1) f='/' ;; 2) f='-' ;; *) f='\' ;; esac
+        printf '\r %s %s %s ' "$f" "$label" "$(( $(date +%s) - t0 ))s"
+        n=$((n+1)); sleep 0.2 2>/dev/null || sleep 1
+      done
+      printf '\r%*s\r' "$((W-1))" ""
+    else
+      out "   $label..."
+    fi
+    rc=0; wait "$PID" || rc=$?
+    PID=""
+  fi
+  if [ "$rc" -ne 0 ]; then
+    last=$(tail -n "+$from" "$LOG" | tail -n 8 | cut -c "1-$((W-3))" | sed 's/^/   /')
+    warn "$label gagal:"
+    out "$last"
+    fail "Perbaiki lalu jalankan ulang."
+  fi
+  ok "$label"
 }
 
 cleanup() {
-  if [ -n "${RUN_PID:-}" ]; then
-    kill "$RUN_PID" 2>/dev/null || true
+  [ -z "$PID" ] || kill "$PID" 2>/dev/null || true
+  [ -z "$TMP" ] || rm -rf "$TMP"
+}
+trap cleanup EXIT
+trap 'printf "\n"; exit 130' INT
+trap 'exit 143' TERM HUP
+
+# ── Paket sistem ────────────────────────────────────────────────────
+node_ok() {
+  need node && need npm &&
+    node -e 'const [a,b]=process.versions.node.split(".").map(Number);process.exit(a>22||(a===22&&b>=13)?0:1)' 2>/dev/null
+}
+
+SUDO=""
+root_prefix() {
+  case "$OS" in termux|mac) return 0 ;; esac
+  [ "$(id -u)" -eq 0 ] && return 0
+  if need sudo; then SUDO=sudo; elif need doas; then SUDO=doas
+  else fail "Butuh root/sudo untuk memasang paket."; fi
+}
+
+# pasang paket...  (nama sesuai package manager)
+pm_install() {
+  case "$PM" in
+    apt-get) run "Update daftar paket" $SUDO apt-get update
+             run "Pasang paket" $SUDO env DEBIAN_FRONTEND=noninteractive apt-get install -y "$@" ;;
+    dnf|yum) run "Pasang paket" $SUDO "$PM" install -y "$@" ;;
+    pacman)  run "Pasang paket" $SUDO pacman -S --needed --noconfirm "$@" ;;
+    apk)     run "Pasang paket" $SUDO apk add "$@" ;;
+    zypper)  run "Pasang paket" $SUDO zypper --non-interactive install "$@" ;;
+    brew)    run "Pasang paket" brew install "$@" ;;
+    pkg)     run "Pasang paket" $SUDO env ASSUME_ALWAYS_YES=yes pkg install -y "$@" ;;
+  esac
+}
+
+confirm() {
+  [ "${LUMINARIS_YES:-0}" = 1 ] && return 0
+  ( : </dev/tty ) 2>/dev/null || return 1
+  printf ' %s [y/N] ' "$1" >/dev/tty
+  ans=""; read -r ans </dev/tty || return 1
+  case "$ans" in [yY]*) return 0 ;; *) return 1 ;; esac
+}
+
+manual_help() {
+  case "$OS" in
+    windows) cmd "winget install OpenJS.NodeJS.LTS"; cmd "winget install Git.Git"
+             info "Lalu buka ulang Git Bash." ;;
+    mac)     info "Pasang Homebrew (brew.sh), lalu:"; cmd "brew install node git" ;;
+    *)       info "Node >= 22.13: nodejs.org/en/download"
+             info "Juga perlu: git curl unzip" ;;
+  esac
+}
+
+system_deps() {
+  if [ "${LUMINARIS_SKIP_DEPS:-0}" = 1 ]; then info "Paket sistem dilewati."; return 0; fi
+
+  if [ "$OS" = termux ]; then
+    run "Update paket Termux" env DEBIAN_FRONTEND=noninteractive pkg update -y
+    set -- git curl unzip python libvips
+    node_ok || set -- "$@" nodejs-lts
+    run "Pasang paket" env DEBIAN_FRONTEND=noninteractive pkg install -y "$@"
+    return 0
   fi
-  if [ -n "${TMP:-}" ]; then
-    rm -rf "$TMP"
-  fi
-  return 0
-}
 
-on_interrupt() {
-  trap - INT TERM
-  clear_line
-  printf '\n  %sDibatalkan.%s\n' "$C_Y" "$C_R"
-  log "Dibatalkan oleh pengguna."
-  [ -n "${RUN_PID:-}" ] && kill "$RUN_PID" 2>/dev/null || true
-  exit 130
-}
-
-# ── Header / step / finish ──────────────────────────────────────────
-header() {
-  rule
-  cols=$(term_cols)
-  printf '  %s%s%s %s%s%s\n' \
-    "$C_B" "$C_M" "LuminarisMD" "$C_R" "$C_D" \
-    "$(clip_line 'Community Installer' $((cols - 15)))"
-  printf '  %s%s%s %s•%s %sLuminarisMD %s%s\n' \
-    "$C_C" "$APP_AUTHOR" "$C_R" "$C_D" "$C_R" "$C_B" "$APP_VERSION" "$C_R"
-  printf '  %s%s%s\n' "$C_D" \
-    "$(clip_line "$ENV_LABEL • $(uname -m) • $(date -u '+%Y-%m-%d %H:%M UTC')" $((cols - 3)))" \
-    "$C_R"
-  rule
-  path_max=$((cols - 12))
-  printf '  %sLog%s     %s\n' "$C_D" "$C_R" "$(clip_line "$LOG" "$path_max")"
-  printf '  %sTarget%s  %s\n' "$C_D" "$C_R" "$(clip_line "$DEST" "$path_max")"
-  printf '\n'
-
-  log "LuminarisMD Community Installer"
-  log "Author: $APP_AUTHOR"
-  log "Version: LuminarisMD $APP_VERSION"
-  log "Tanggal: $(date -u '+%Y-%m-%d %H:%M:%S UTC')"
-  log "Lingkungan: $ENV_LABEL $(uname -m)"
-  log "Target: $DEST"
-  log "Log: $LOG"
-  log "============================================================"
-}
-
-step() {
-  step_num=$1
-  step_title=$2
-  printf '\n'
-  if [ "$IS_TTY" = "1" ]; then
-    cols=$(term_cols)
-    printf '  %s[%s/%s]%s %s%s%s\n' \
-      "$C_D" "$step_num" "$TOTAL_STEPS" "$C_R" "$C_B" \
-      "$(clip_line "$step_title" $((cols - 9)))" "$C_R"
-    n=$((cols - 3))
-    printf '  %s' "$C_D"
-    awk -v n="$n" 'BEGIN { for (i = 0; i < n; i++) printf "─" }'
-    printf '%s\n' "$C_R"
-  else
-    printf '  [%s/%s] %s\n' "$step_num" "$TOTAL_STEPS" "$step_title"
-  fi
-  log ""
-  log "[$step_num/$TOTAL_STEPS] $step_title"
-}
-
-finish() {
-  progress 100 "Instalasi selesai"
-  printf '\n'
-  rule
-  printf '  %s%s✓ Instalasi selesai%s  %s(%s)%s\n' \
-    "$C_B" "$C_G" "$C_R" "$C_D" "$(elapsed)" "$C_R"
-  printf '  %s%s%s %s•%s %sLuminarisMD %s%s\n' \
-    "$C_C" "$APP_AUTHOR" "$C_R" "$C_D" "$C_R" "$C_B" "$APP_VERSION" "$C_R"
-  rule
-  printf '\n  %sLangkah berikutnya%s\n' "$C_B" "$C_R"
-  cols=$(term_cols)
-  printf '    %s1.%s cd %s\n' "$C_D" "$C_R" "$(clip_line "$DEST" $((cols - 12)))"
-  printf '    %s2.%s %s\n' "$C_D" "$C_R" \
-    "$(clip_line 'nano config.js  (botNumber, ownerNumber, botName)' $((cols - 8)))"
-  printf '    %s3.%s npm start\n' "$C_D" "$C_R"
-  printf '    %s4.%s %s\n' "$C_D" "$C_R" \
-    "$(clip_line 'Tautkan WhatsApp lewat pairing code / QR' $((cols - 8)))"
-
-  printf '\n  %sffmpeg%s  ' "$C_D" "$C_R"
-  if need ffmpeg && need ffprobe; then
-    printf '%s✓ siap%s\n' "$C_G" "$C_R"
-  else
-    printf '%s! belum ada%s\n' "$C_Y" "$C_R"
-    case "$ENV_LABEL" in
-      Termux) printf '    pkg install ffmpeg\n' ;;
-      Darwin) printf '    brew install ffmpeg\n' ;;
-      *)      printf '    sudo apt install ffmpeg\n' ;;
+  set --
+  for c in git curl unzip; do need "$c" || set -- "$@" "$c"; done
+  if ! node_ok; then
+    case "$PM" in
+      brew)   set -- "$@" node ;;
+      zypper) set -- "$@" nodejs-default npm-default ;;
+      pkg) set -- "$@" node npm ;;
+      *)      set -- "$@" nodejs npm ;;
     esac
   fi
-
-  printf '  %sLog%s     %s\n' "$C_D" "$C_R" "$(clip_line "$LOG" $((cols - 12)))"
-  printf '\n'
-
-  log ""
-  log "Instalasi selesai dalam $(elapsed)."
-  log "Author: $APP_AUTHOR • LuminarisMD $APP_VERSION"
-  log "Log: $LOG"
+  if [ $# -eq 0 ]; then ok "Semua sudah ada"; return 0; fi
+  warn "Belum ada/terlalu lama: $*"
+  if [ -z "$PM" ]; then manual_help; fail "Pasang dulu, lalu jalankan ulang."; fi
+  if ! confirm "Pasang dengan $PM?"; then
+    manual_help; fail "Dibatalkan. Atau pakai LUMINARIS_YES=1."
+  fi
+  root_prefix
+  if [ -n "$SUDO" ] && [ "$SUDO" = sudo ]; then
+    # minta password sekarang, sebelum spinner berjalan
+    ( : </dev/tty ) 2>/dev/null && { sudo -v </dev/tty || fail "sudo ditolak."; }
+  fi
+  pm_install "$@"
 }
 
-tidy_log() {
-  [ -f "$LOG" ] || return 0
-  tr '\r' '\n' <"$LOG" >"$LOG.tmp" 2>/dev/null && mv "$LOG.tmp" "$LOG" || true
-  return 0
-}
-
-# Jalankan perintah dengan spinner + hidden output (output masuk log).
-run() {
-  run_pct=$1
-  run_label=$2
-  shift 2
-
-  log ""
-  log "$ $*"
-
-  if [ ! -t 1 ]; then
-    printf '  %s▸%s %s...\n' "$C_C" "$C_R" "$run_label"
-    : >"$TMP/cmd.out"
-    if "$@" >"$TMP/cmd.out" 2>&1 </dev/null; then
-      cat "$TMP/cmd.out" >>"$LOG"
-      progress "$run_pct" "$run_label"
-      return 0
-    fi
-    cat "$TMP/cmd.out" >>"$LOG"
-    fail "$run_label"
-  fi
-
-  : >"$TMP/cmd.out"
-  "$@" >"$TMP/cmd.out" 2>&1 </dev/null &
-  RUN_PID=$!
-
-  run_i=0
-  while kill -0 "$RUN_PID" 2>/dev/null; do
-    run_spin=$(spin_char "$run_i")
-    draw_bar "$PCT" "$run_label" live "$run_spin"
-    run_i=$((run_i + 1))
-    sleep 1
-  done
-
-  if wait "$RUN_PID"; then
-    run_status=0
-  else
-    run_status=$?
-  fi
-  RUN_PID=""
-
-  cat "$TMP/cmd.out" >>"$LOG"
-
-  if [ "$run_status" -ne 0 ]; then
-    fail "$run_label (exit $run_status)"
-  fi
-
-  clear_line
-  progress "$run_pct" "$run_label"
+# canvas tidak punya binary siap pakai di Android, jadi dikompilasi.
+termux_canvas() {
+  [ "$OS" = termux ] && [ "${LUMINARIS_SKIP_DEPS:-0}" != 1 ] || return 0
+  grep -q '"canvas"' package.json || return 0
+  run "Pasang alat build canvas" env DEBIAN_FRONTEND=noninteractive pkg install -y \
+    build-essential binutils pkg-config xorgproto libcairo pango libjpeg-turbo giflib librsvg
+  export GYP_DEFINES="android_ndk_path=''"
 }
 
 # ── Mulai ───────────────────────────────────────────────────────────
-TMP=$(mktemp -d) || {
-  printf 'Gagal membuat direktori sementara.\n' >&2
-  exit 1
-}
-trap cleanup EXIT
-trap on_interrupt INT TERM
+: >"$LOG" 2>/dev/null || { printf 'Tidak bisa menulis log: %s\n' "$LOG" >&2; exit 1; }
+TMP=$(mktemp -d)
 
-: >"$LOG" 2>/dev/null || {
-  printf 'Tidak bisa menulis log: %s\n' "$LOG" >&2
-  exit 1
-}
+out ""; rule
+out " ${B}LuminarisMD$R installer"
+out " $D$NAME · $(uname -m)$R"
+rule
+log "LuminarisMD installer $(date -u '+%Y-%m-%d %H:%M:%S UTC') | $NAME | $(uname -m) | pm=${PM:-none}"
+[ "$OS" = termux ] && info "Jangan tutup Termux. Bisa 5-15 menit."
 
-header
-progress 0 "Memulai"
+RESUME=0
+if [ -f "$DEST/$MARK" ]; then RESUME=1
+elif [ -e "$DEST" ] && [ -n "$(ls -A "$DEST" 2>/dev/null)" ]; then
+  fail "Folder $DEST tidak kosong. Set LUMINARIS_DIR=/path/lain"
+fi
 
-# ── 1. Prasyarat sistem ─────────────────────────────────────────────
-step 1 "Prasyarat sistem"
-if is_termux; then
-  ok "Lingkungan: Termux ($(uname -m))"
-  if [ "${LUMINARIS_SKIP_DEPS:-0}" != "1" ]; then
-    run 6 "Memperbarui repositori Termux" pkg update -y
-    if need dpkg; then
-      run 10 "Menyelesaikan konfigurasi paket tertunda" dpkg --force-confold --configure -a
-    fi
-    # --force-confold: jangan berhenti di prompt conffile saat script dijalankan via curl | sh.
-    run 20 "Meng-upgrade paket Termux" pkg upgrade -y -o Dpkg::Options::=--force-confold
-    run 30 "Memasang paket sistem + ffmpeg" pkg install -y -o Dpkg::Options::=--force-confold \
-      nodejs-lts git unzip python build-essential pkg-config libvips ffmpeg
-  else
-    warn "Install paket sistem dilewati (LUMINARIS_SKIP_DEPS=1)"
-  fi
+step "Paket sistem"
+system_deps
+
+step "Cek Node.js"
+node_ok || { manual_help; fail "Butuh Node.js >= 22.13.0 dan npm (sekarang: $(node -v 2>/dev/null || echo tidak ada))."; }
+ok "Node.js $(node -v)"
+for c in curl unzip git; do need "$c" || fail "'$c' belum terpasang."; done
+
+step "Unduh"
+if [ "$RESUME" = 1 ]; then
+  ok "Melanjutkan instalasi sebelumnya"
 else
-  ok "Lingkungan: $ENV_LABEL ($(uname -m))"
-  for c in curl unzip git node npm; do
-    need "$c" || fail "'$c' tidak ada. Install dulu lalu jalankan ulang."
-    ok "$c ditemukan"
-  done
-  progress 30 "Prasyarat sistem siap"
+  run "Unduh rilis terbaru" curl -fsSL --retry 3 "$ZIP_URL" -o "$TMP/pkg.zip"
 fi
 
-need node || fail "Node.js belum terpasang. Termux: pkg install nodejs-lts"
-need npm  || fail "npm belum terpasang."
-need curl || fail "curl belum terpasang."
-need unzip || fail "unzip belum terpasang."
-
-if need ffmpeg && need ffprobe; then
-  ok "ffmpeg & ffprobe siap"
+step "Ekstrak"
+if [ "$RESUME" = 1 ]; then
+  ok "Sudah diekstrak"
 else
-  warn "ffmpeg/ffprobe belum ada — fitur audio/video tidak akan jalan"
+  run "Ekstrak paket" unzip -q "$TMP/pkg.zip" -d "$TMP/src"
+  SRC="$TMP/src"
+  set -- "$SRC"/*
+  if [ $# -eq 1 ] && [ -d "$1" ]; then SRC=$1; fi
+  [ -f "$SRC/package.json" ] || fail "ZIP tidak valid (package.json tidak ada)."
+  mkdir -p "$DEST"
+  : >"$DEST/$MARK"
+  cp -R "$SRC"/. "$DEST"/
 fi
+cd "$DEST"
 
-# ── 2. Versi Node ───────────────────────────────────────────────────
-step 2 "Memeriksa Node.js"
-if ! node -v >/dev/null 2>&1; then
-  fail "Node.js tidak bisa dijalankan (libc++ mungkin usang). Di Termux jalankan: pkg upgrade -y && pkg install --reinstall libc++ nodejs-lts"
-fi
-
-major=$(node -p "process.versions.node.split('.')[0]")
-minor=$(node -p "process.versions.node.split('.')[1]")
-say "Node.js: $(node -v) (butuh >= 22.13.0)"
-if [ "$major" -lt 22 ] || { [ "$major" -eq 22 ] && [ "$minor" -lt 13 ]; }; then
-  fail "Node.js $(node -v) terlalu lama. Butuh >= 22.13.0."
-fi
-ok "Versi Node.js memenuhi syarat"
-progress 34 "Node.js siap"
-
-# ── 3. Folder tujuan ────────────────────────────────────────────────
-step 3 "Menyiapkan folder tujuan"
-case "$DEST" in
-  ""|"/"|"$HOME"|"$HOME/") fail "LUMINARIS_DIR tidak valid: $DEST" ;;
-esac
-case "/$DEST/" in
-  */../*|*/./*) fail "LUMINARIS_DIR tidak boleh mengandung '.' atau '..': $DEST" ;;
-esac
-if [ -e "$DEST" ] && [ ! -d "$DEST" ]; then
-  fail "$DEST ada tetapi bukan folder."
-fi
-
-if [ -e "$DEST" ] && [ -n "$(ls -A "$DEST" 2>/dev/null)" ]; then
-  UPDATE=1
-  BACKUP="${DEST}.backup-$(date '+%Y%m%d-%H%M%S')-$$"
-  say "Folder sudah ada — mode update"
-  say "Pastikan bot sudah berhenti sebelum update."
-  say "Folder lama dipindahkan ke: $BACKUP"
-  if mv "$DEST" "$BACKUP"; then
-    ok "Backup dibuat"
-  else
-    fail "Gagal memindahkan folder lama ke backup."
-  fi
-  if mkdir -p "$DEST"; then
-    ok "Folder baru: $DEST"
-  else
-    fail "Gagal membuat folder: $DEST"
-  fi
-  progress 40 "Folder baru siap"
+step "Dependensi npm"
+if [ "${LUMINARIS_SKIP_INSTALL:-0}" = 1 ]; then
+  info "npm install dilewati."
 else
-  if mkdir -p "$DEST"; then
-    ok "Folder: $DEST"
-  else
-    fail "Gagal membuat folder: $DEST"
-  fi
-  progress 40 "Folder tujuan siap"
+  termux_canvas
+  run "npm install (agak lama)" npm install --no-audit --no-fund
+  [ "$OS" != termux ] || run "Pasang sharp (wasm)" npm install --no-audit --no-fund @img/sharp-wasm32
 fi
+rm -f "$MARK"
 
-# ── 4. Unduh & ekstrak rilis terbaru ────────────────────────────────
-step 4 "Mengunduh & mengekstrak paket"
-say "Rilis: $ZIP_URL"
-say "Mencari sumber paket yang bisa diakses..."
-DOWNLOAD_URL=$(pick_zip_url) || fail "Semua sumber paket tidak bisa diakses. Periksa koneksi internet."
-if [ "$DOWNLOAD_URL" != "$ZIP_URL" ]; then
-  say "Jalur alternatif: $DOWNLOAD_URL"
-fi
+# ── Selesai ─────────────────────────────────────────────────────────
+out ""; rule
+out " $G$B$S_OK Instalasi selesai$R"
+rule
+out " ${B}1.$R Masuk folder"; cmd "cd \"$DEST\""
+out " ${B}2.$R Isi botNumber, ownerNumber, botName"; cmd "nano config.js"
+out " ${B}3.$R Jalankan"; cmd "npm start"
+out " ${B}4.$R Tautkan WhatsApp (pairing/QR)"
 
-say "Memeriksa checksum rilis..."
-EXPECTED_SHA=$(release_digest | tr 'A-F' 'a-f' || true)
-if [ -n "$EXPECTED_SHA" ]; then
-  say "Checksum rilis: $(printf '%s' "$EXPECTED_SHA" | cut -c1-12)..."
-else
-  warn "Checksum tidak tersedia — verifikasi dilewati"
-fi
-
-run 55 "Mengunduh rilis terbaru" \
-  curl -fL -sS --connect-timeout 15 --retry 2 --retry-delay 1 "$DOWNLOAD_URL" -o "$TMP/pkg.zip"
-
-if [ -n "$EXPECTED_SHA" ]; then
-  ACTUAL_SHA=$(sha256_of "$TMP/pkg.zip" || true)
-  if [ -z "$ACTUAL_SHA" ]; then
-    warn "sha256sum tidak tersedia — checksum dilewati"
-  elif [ "$ACTUAL_SHA" = "$EXPECTED_SHA" ]; then
-    ok "Checksum SHA-256 cocok"
-  else
-    fail "Checksum paket tidak cocok. Unduhan dibatalkan."
-  fi
-fi
-
-run 65 "Mengekstrak paket" unzip -q "$TMP/pkg.zip" -d "$TMP/src"
-
-SRC="$TMP/src"
-set -- "$SRC"/*
-if [ "$#" -eq 1 ] && [ -d "$1" ]; then SRC="$1"; fi
-[ -f "$SRC/package.json" ] || fail "Isi ZIP tidak valid (package.json tidak ditemukan)."
-
-if cp -R "$SRC"/. "$DEST"/; then
-  ok "Paket diekstrak ke $DEST"
-else
-  fail "Gagal menyalin paket ke $DEST."
-fi
-progress 70 "Paket diekstrak"
-
-if [ "$UPDATE" = "1" ]; then
-  say "Memulihkan data pengguna dari backup..."
-  if [ -f "$BACKUP/config.js" ]; then
-    if ! command -v cmp >/dev/null 2>&1 || ! cmp -s "$BACKUP/config.js" "$DEST/config.js"; then
-      cp -p "$DEST/config.js" "$DEST/config.new.js" || fail "Gagal menyimpan config default baru."
-      restore_msg="  config.js lama dipertahankan; default baru: config.new.js"
-    else
-      restore_msg="  config.js lama dipertahankan"
-    fi
-    printf '  %s\n' "$restore_msg"
-    log "$restore_msg"
-    cp -p "$BACKUP/config.js" "$DEST/config.js" || fail "Gagal memulihkan config.js."
-  fi
-  for p in .env session data logs; do
-    if [ -e "$BACKUP/$p" ]; then
-      rm -rf "$DEST/$p"
-      cp -Rp "$BACKUP/$p" "$DEST/$p" || fail "Gagal memulihkan $p dari backup."
-      ok "$p dipertahankan"
-    fi
-  done
-  ok "Data pengguna dipulihkan"
-  progress 74 "Data pengguna dipulihkan"
-fi
-
-# ── 5. Dependensi npm ───────────────────────────────────────────────
-step 5 "Memasang dependensi"
-cd "$DEST" || fail "Tidak bisa masuk ke $DEST"
-
-if [ "${LUMINARIS_SKIP_INSTALL:-0}" != "1" ]; then
-  if is_termux; then
-    say "Menyiapkan toolchain build Termux..."
-    if need python; then export PYTHON="$(command -v python)"; fi
-    if need clang; then export CC="$(command -v clang)"; fi
-    if need clang++; then export CXX="$(command -v clang++)"; fi
-    printf '  %sPYTHON=%s  CC=%s  CXX=%s%s\n' \
-      "$C_D" "${PYTHON:-?}" "${CC:-?}" "${CXX:-?}" "$C_R"
-    log "  PYTHON=${PYTHON:-?} CC=${CC:-?} CXX=${CXX:-?}"
-
-    run 78 "Membersihkan cache dan artefak lama" \
-      rm -rf node_modules package-lock.json bun.lockb "$HOME/.npm/_cacache" "$HOME/.bun/install/cache"
-  fi
-
-  # npm 12+ memblokir dependency git (EALLOWGIT) dan lifecycle script secara default.
-  # --allow-git=root hanya mengizinkan git dep di package.json root; flag script
-  # mengembalikan perilaku npm <=11 agar canvas/esbuild/baileys bisa build.
-  npm_major=$(npm --version 2>/dev/null | cut -d. -f1)
-  case "$npm_major" in
-    ''|*[!0-9]*) npm_major=0 ;;
+if ! need ffmpeg; then
+  out ""; warn "ffmpeg belum ada (audio/video):"
+  case "$PM" in
+    pkg)     if [ "$OS" = termux ]; then cmd "pkg install ffmpeg"; else cmd "sudo pkg install ffmpeg"; fi ;;
+    apt-get) cmd "sudo apt-get install ffmpeg" ;;
+    pacman)  cmd "sudo pacman -S ffmpeg" ;;
+    apk)     cmd "apk add ffmpeg" ;;
+    brew)    cmd "brew install ffmpeg" ;;
+    dnf|yum|zypper) cmd "sudo $PM install ffmpeg"; info "Mungkin perlu repo tambahan." ;;
+    *)       if [ "$OS" = windows ]; then cmd "winget install Gyan.FFmpeg"; else info "ffmpeg.org/download.html"; fi ;;
   esac
-
-  npm_install() {
-    ni_pct=$1
-    ni_label=$2
-    shift 2
-    if [ "$npm_major" -ge 12 ]; then
-      run "$ni_pct" "$ni_label" \
-        npm install --no-audit --no-fund --allow-git=root --dangerously-allow-all-scripts "$@"
-    else
-      run "$ni_pct" "$ni_label" npm install --no-audit --no-fund "$@"
-    fi
-  }
-
-  if [ "$npm_major" -ge 12 ]; then
-    say "npm $npm_major: mengizinkan git dependency root dan install scripts"
-  fi
-
-  npm_install 92 "Memasang dependensi npm"
-  if is_termux; then
-    npm_install 97 "Menambahkan sharp untuk Termux" @img/sharp-wasm32
-  fi
-  ok "Dependensi terpasang"
-else
-  warn "npm install dilewati (LUMINARIS_SKIP_INSTALL=1)"
 fi
-
-finish
-tidy_log
-
-# Installer berjalan di proses terpisah saat dipanggil via `curl | sh`, jadi
-# `cd` di sini tidak bisa memindahkan folder shell pemanggil. Quick install di
-# README memakai `... | sh && cd ~/LuminarisMD`; untuk masuk otomatis lewat
-# script ini, set LUMINARIS_OPEN_SHELL=1 (butuh terminal/TTY).
-cd "$DEST" 2>/dev/null || true
-
-if [ "${LUMINARIS_OPEN_SHELL:-0}" = "1" ]; then
-  # test -r/-w pada /dev/tty tetap true walau proses tidak punya controlling
-  # terminal, jadi coba buka file descriptor-nya langsung.
-  if (exec 3</dev/tty) 2>/dev/null && (exec 3>/dev/tty) 2>/dev/null; then
-    shell_bin="${SHELL:-sh}"
-    case "$shell_bin" in
-      /*)
-        if [ ! -f "$shell_bin" ] || [ ! -x "$shell_bin" ]; then
-          shell_bin=sh
-        fi
-        ;;
-      *)
-        shell_bin=$(command -v "$shell_bin" 2>/dev/null || printf 'sh')
-        ;;
-    esac
-    printf '\n  %sMembuka shell di %s%s\n' "$C_D" "$DEST" "$C_R"
-    log "Membuka shell di $DEST"
-    cleanup
-    trap - EXIT INT TERM
-    cd "$DEST" || exit 1
-    "$shell_bin" -i </dev/tty >/dev/tty 2>&1 || true
-  else
-    warn "LUMINARIS_OPEN_SHELL=1 tetapi /dev/tty tidak tersedia"
-  fi
-fi
+[ "$OS" != termux ] || { out ""; info "Agar bot tidak dimatikan Android:"; cmd "termux-wake-lock"; }
+out ""; info "Log: $LOG"
