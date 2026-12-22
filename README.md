@@ -507,7 +507,9 @@ Jika WhatsApp menolak sesi atau logout perangkat (`401 logged out`, `bad session
 
 ## Lisensi
 
-Tidak ada lisensi open-source yang disertakan dalam repository ini. Kecuali owner memberikan lisensi, semua hak dilindungi. Hubungi [Froegeg](https://github.com/froegeg) sebelum mendistribusikan ulang, menjual, atau menerbitkan versi turunan.
+LuminarisMD Community dilisensikan di bawah **MIT License + Commons Clause 1.0**. Kamu bebas menggunakan, menyalin, mengubah, dan menyebarkan paket ini, tetapi **tidak boleh menjual** paket ini atau produk/layanan yang nilainya berasal secara substansial dari paket ini. Lihat [LICENSE](LICENSE) untuk teks lengkap.
+
+> Commons Clause bukan lisensi open-source menurut OSI.
 
 <p align="center">
   <sub>Dibuat dengan hati-hati oleh Froegeg · Powered by @laminaris/baileys</sub>
